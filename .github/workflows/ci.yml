@@ -1,0 +1,223 @@
+name: Terraform CI
+
+on:
+  push:
+    branches:
+      - featurebranch
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+
+env:
+  TF_WORKING_DIR: ./terraform
+
+jobs:
+
+  # ============================================================
+  # JOB 1 - TERRAFORM CI
+  # ============================================================
+
+  terraform-ci:
+
+    name: Terraform CI
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # --------------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------------
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+
+      # --------------------------------------------------------
+      # 2. Azure OIDC Login
+      # --------------------------------------------------------
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+
+      # --------------------------------------------------------
+      # 3. Verify Azure Login
+      # --------------------------------------------------------
+
+      - name: Verify Azure Account
+        run: |
+          az account show
+
+
+      # --------------------------------------------------------
+      # 4. Setup Terraform
+      # --------------------------------------------------------
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+
+      # --------------------------------------------------------
+      # 5. Terraform Init
+      # --------------------------------------------------------
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init
+
+
+      # --------------------------------------------------------
+      # 6. Terraform Format
+      # --------------------------------------------------------
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform fmt -check -recursive
+
+
+      # --------------------------------------------------------
+      # 7. Terraform Validate
+      # --------------------------------------------------------
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform validate
+
+
+      # --------------------------------------------------------
+      # 8. Terraform Security Scan
+      # --------------------------------------------------------
+
+      - name: Terraform Security Scan - Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ./terraform
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          format: table
+
+
+      # --------------------------------------------------------
+      # 9. Terraform Plan
+      # --------------------------------------------------------
+
+      - name: Terraform Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -out=tfplan
+
+
+      # --------------------------------------------------------
+      # 10. Upload Terraform Plan
+      # --------------------------------------------------------
+
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: ./terraform/tfplan
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB 2 - MANUAL PLAN APPROVAL
+  # ============================================================
+
+  plan-approval:
+
+    name: Manual Plan Approval
+    needs: terraform-ci
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: plan-approval
+
+    steps:
+
+      - name: Plan Approved
+        run: |
+          echo "Terraform Plan approved successfully."
+          echo "Proceeding to Pull Request creation."
+
+
+  # ============================================================
+  # JOB 3 - CREATE PR
+  # ============================================================
+
+  create-pr:
+
+    name: Create Pull Request
+    needs: plan-approval
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # --------------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------------
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+
+      # --------------------------------------------------------
+      # 2. Create Pull Request
+      # --------------------------------------------------------
+
+      - name: Create Pull Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+
+          echo "Checking existing Pull Requests..."
+
+          PR_NUMBER=$(gh pr list \
+            --base main \
+            --head featurebranch \
+            --state open \
+            --json number \
+            --jq '.[0].number')
+
+          if [ -n "$PR_NUMBER" ]; then
+
+            echo "Pull Request already exists: #$PR_NUMBER"
+
+          else
+
+            echo "Creating Pull Request..."
+
+            gh pr create \
+              --base main \
+              --head featurebranch \
+              --title "Terraform Changes - featurebranch to main" \
+              --body "## Terraform CI Passed
+
+              Terraform CI completed successfully.
+
+              ### Checks Passed
+
+              - Azure OIDC Authentication
+              - Terraform Init
+              - Terraform Format
+              - Terraform Validate
+              - Trivy Security Scan
+              - Terraform Plan
+              - Manual Plan Approval
+
+              Please review and approve this Pull Request."
+
+          fi
